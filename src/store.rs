@@ -246,6 +246,12 @@ pub struct Vault {
 }
 
 #[derive(Debug, Default)]
+pub struct PurgeReport {
+    pub entries: Vec<EntryRecord>,
+    pub cleanup_errors: Vec<anyhow::Error>,
+}
+
+#[derive(Debug, Default)]
 pub struct VerifyReport {
     pub entries: usize,
     pub versions: usize,
@@ -581,6 +587,13 @@ impl Vault {
             if path.extension().is_some_and(|e| e == "json") {
                 let meta: PendingMeta = serde_json::from_slice(&fs::read(&path)?)
                     .with_context(|| format!("corrupt pending record {}", path.display()))?;
+                ensure!(
+                    valid_pending_id(&meta.id)
+                        && path.file_stem().and_then(|stem| stem.to_str())
+                            == Some(meta.id.as_str()),
+                    "pending id does not match {}",
+                    path.display()
+                );
                 out.push(meta);
             }
         }
@@ -745,13 +758,37 @@ impl Vault {
     /// Deletes an entry softly: tombstoned, ciphertexts kept, restorable with
     /// `restore_deleted` for `TRASH_RETENTION`; the name is free for a new entry.
     pub fn remove(&mut self, keys: &KeyMaterial, entry_ref: &EntryRef) -> Result<Uuid> {
-        let mut manifest = self.manifest.clone();
-        let e = Self::live_mut(&mut manifest, entry_ref)?;
-        e.deleted = true;
-        e.updated_at = now();
-        let id = e.id;
-        self.commit(keys, manifest)?;
+        let id = self
+            .find(entry_ref)
+            .with_context(|| format!("{entry_ref} does not exist"))?
+            .id;
+        self.remove_many(keys, &BTreeSet::from([id]))?;
         Ok(id)
+    }
+
+    /// Moves an entire selection of active entries to the trash in one signed update.
+    pub fn remove_many(
+        &mut self,
+        keys: &KeyMaterial,
+        ids: &BTreeSet<Uuid>,
+    ) -> Result<Vec<EntryRecord>> {
+        ensure!(!ids.is_empty(), "no entries selected");
+        let mut manifest = self.manifest.clone();
+        let mut removed = Vec::with_capacity(ids.len());
+        let timestamp = now();
+        for entry in &mut manifest.entries {
+            if !entry.deleted && ids.contains(&entry.id) {
+                entry.deleted = true;
+                entry.updated_at.clone_from(&timestamp);
+                removed.push(entry.clone());
+            }
+        }
+        ensure!(
+            removed.len() == ids.len(),
+            "selection includes an inactive entry"
+        );
+        self.commit(keys, manifest)?;
+        Ok(removed)
     }
 
     /// Soft-deleted entries, oldest deletion first.
@@ -821,37 +858,71 @@ impl Vault {
         &mut self,
         keys: &KeyMaterial,
         now: OffsetDateTime,
-    ) -> Result<Vec<EntryRecord>> {
-        let ids = expired_trash(&self.manifest.entries, now);
-        ids.into_iter().map(|id| self.purge(keys, id)).collect()
+    ) -> Result<PurgeReport> {
+        let ids = expired_trash(&self.manifest.entries, now)
+            .into_iter()
+            .collect();
+        self.purge_deleted(keys, &ids)
     }
 
-    /// Hard delete: removes a soft-deleted entry from the manifest, then every
-    /// stored version and every pending candidate for it.
-    fn purge(&mut self, keys: &KeyMaterial, id: Uuid) -> Result<EntryRecord> {
+    /// Removes selected trash entries from the signed manifest and deletes their artifacts.
+    pub fn purge_deleted(
+        &mut self,
+        keys: &KeyMaterial,
+        ids: &BTreeSet<Uuid>,
+    ) -> Result<PurgeReport> {
+        if ids.is_empty() {
+            return Ok(PurgeReport::default());
+        }
         let mut manifest = self.manifest.clone();
-        let i = manifest
+        let entries: Vec<_> = manifest
             .entries
-            .iter()
-            .position(|e| e.deleted && e.id == id)
-            .with_context(|| format!("entry {id} is not in the trash"))?;
-        let record = manifest.entries.remove(i);
-        // Manifest first: an interrupted purge leaves orphan files that `verify`
-        // reports, never a manifest pointing at missing ciphertexts.
+            .extract_if(.., |entry| entry.deleted && ids.contains(&entry.id))
+            .collect();
+        ensure!(
+            entries.len() == ids.len(),
+            "selection includes an entry outside the trash"
+        );
+
+        let pending: Vec<_> = self
+            .pending()?
+            .into_iter()
+            .filter(|candidate| ids.contains(&candidate.header.entry_id))
+            .collect();
+        // A leftover v1 candidate from a failed activation cleanup could otherwise
+        // recreate a purged entry. Discard candidates while the trash still owns the IDs.
+        for candidate in pending {
+            for suffix in ["age", "json"] {
+                let path = self
+                    .dir
+                    .join("pending")
+                    .join(format!("{}.{suffix}", candidate.id));
+                if let Err(err) = fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(err).with_context(|| format!("cannot remove {}", path.display()));
+                }
+            }
+        }
+
+        // Commit before removing versions. An interruption can leave orphan files for
+        // verify to report, but cannot leave a manifest pointing at missing versions.
         self.commit(keys, manifest)?;
-        let dir = self.dir.join("entries").join(id.to_string());
-        match fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("cannot remove {}", dir.display()));
+        let mut cleanup_errors = Vec::new();
+        for entry in &entries {
+            let path = self.dir.join("entries").join(entry.id.to_string());
+            if let Err(err) = fs::remove_dir_all(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                cleanup_errors.push(
+                    anyhow::Error::new(err).context(format!("cannot remove {}", path.display())),
+                );
             }
-            _ => {}
         }
-        for p in self.pending()? {
-            if p.header.entry_id == id {
-                self.drop_pending(&p.id)?;
-            }
-        }
-        Ok(record)
+        Ok(PurgeReport {
+            entries,
+            cleanup_errors,
+        })
     }
 
     /// Sets and removes labels (no new version; the signed manifest changes).

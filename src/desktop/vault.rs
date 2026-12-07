@@ -52,6 +52,12 @@ pub enum Action {
     Restore {
         target: Target,
     },
+    BatchDelete {
+        targets: Vec<Target>,
+    },
+    Purge {
+        targets: Vec<Target>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -164,7 +170,9 @@ pub fn dispatch(dir: &Path, action: Action, passphrase: Option<Zeroizing<String>
         return json!({ "status": "passphrase", "message": message });
     };
     drop(passphrase);
-    super::super::purge_expired(&mut vault, &keys);
+    if !matches!(action, Action::Purge { .. }) {
+        super::super::purge_expired(&mut vault, &keys);
+    }
 
     match apply(&mut vault, &keys, action) {
         Ok(data) => ok(data),
@@ -301,9 +309,50 @@ fn apply(vault: &mut Vault, keys: &KeyMaterial, action: Action) -> Result<Value>
             let entry = write_error(vault.restore_deleted(keys, entry.id))?;
             return Ok(audited(vault, "trash.restore", &entry, entry.id));
         }
+        Action::BatchDelete { targets } => {
+            let ids = selected_ids(vault, &targets, false)?;
+            let moved = write_error(vault.remove_many(keys, &ids))?;
+            return Ok(audit_batch(vault, "rm", &moved, false));
+        }
+        Action::Purge { targets } => {
+            let ids = selected_ids(vault, &targets, true)?;
+            let purged = write_error(vault.purge_deleted(keys, &ids))?;
+            return Ok(audit_batch(
+                vault,
+                "trash.purge",
+                &purged.entries,
+                !purged.cleanup_errors.is_empty(),
+            ));
+        }
         Action::List | Action::Copy { .. } => anyhow::bail!("此操作无法修改凭证。"),
     };
     Ok(json!({ "id": id }))
+}
+
+fn selected_ids(vault: &Vault, targets: &[Target], deleted: bool) -> Result<BTreeSet<Uuid>> {
+    ensure!(!targets.is_empty(), "请选择凭证后再试。");
+    let mut ids = BTreeSet::new();
+    for target in targets {
+        let entry = target.entry(vault, deleted)?;
+        ensure!(ids.insert(entry.id), "选择中有重复条目，请刷新后重试。");
+    }
+    Ok(ids)
+}
+
+fn audit_batch(vault: &Vault, event: &str, entries: &[EntryRecord], cleanup_failed: bool) -> Value {
+    let mut audit_failed = false;
+    for entry in entries {
+        audit_failed |= super::super::audit_delete(vault, event, entry).is_err();
+    }
+    let warning = match (cleanup_failed, audit_failed) {
+        (true, true) => Some("部分凭证文件和操作记录处理失败。请运行 jinnang verify 检查凭证库。"),
+        (true, false) => {
+            Some("条目已从回收站移除，但部分凭证文件未能删除。请运行 jinnang verify 检查。")
+        }
+        (false, true) => Some("凭证已更新，但部分操作记录未能写入。"),
+        (false, false) => None,
+    };
+    json!({ "count": entries.len(), "warning": warning })
 }
 
 fn validate_fields(ty: EntryType, fields: &mut Fields, public: &BTreeSet<String>) -> Result<()> {
@@ -335,6 +384,117 @@ mod tests {
             "updated_at": value["updated_at"],
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn batch_deletion_validates_the_whole_selection_and_purges_only_selected_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("vault");
+        let passphrase = SecretString::from("batch test passphrase".to_owned());
+        Vault::init(&dir, &passphrase, &root.path().join("recovery")).unwrap();
+        let mut vault = Vault::open(&dir, true).unwrap();
+        let keys = vault.unlock(&passphrase).unwrap();
+
+        let submit = |vault: &Vault, name: &EntryRef, rotate| {
+            vault
+                .submit(
+                    name,
+                    EntryType::ApiToken,
+                    [("token".into(), "fixture token".to_owned().into())].into(),
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                    Labels::new(),
+                    None,
+                    rotate,
+                )
+                .unwrap()
+                .id
+        };
+        let target = |entry: &EntryRecord| target_from(&super::super::super::entry_json(entry));
+        let first_ref = Reference::parse_entry("jn://team/first").unwrap();
+        let second_ref = Reference::parse_entry("jn://team/second").unwrap();
+        let first = submit(&vault, &first_ref, false);
+        vault.activate(&keys, &first).unwrap();
+        let version_two = submit(&vault, &first_ref, true);
+        let first = vault.activate(&keys, &version_two).unwrap();
+        let second = submit(&vault, &second_ref, false);
+        let second = vault.activate(&keys, &second).unwrap();
+        let pending = submit(&vault, &first_ref, true);
+
+        vault
+            .describe(&keys, &second_ref, Some("changed outside selection".into()))
+            .unwrap();
+        let seq = vault.manifest.seq;
+        assert!(
+            apply(
+                &mut vault,
+                &keys,
+                Action::BatchDelete {
+                    targets: vec![target(&first), target(&second)],
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(vault.manifest.seq, seq);
+        assert_eq!(vault.entries().count(), 2);
+
+        let current_second = vault.find(&second_ref).unwrap().clone();
+        let moved = apply(
+            &mut vault,
+            &keys,
+            Action::BatchDelete {
+                targets: vec![target(&first), target(&current_second)],
+            },
+        )
+        .unwrap();
+        assert_eq!(moved["count"], 2);
+        assert_eq!(vault.manifest.seq, seq + 1);
+        let trash: Vec<_> = vault.deleted().into_iter().cloned().collect();
+        assert_eq!(trash.len(), 2);
+
+        let replacement = submit(&vault, &first_ref, false);
+        let replacement = vault.activate(&keys, &replacement).unwrap();
+        let replacement_pending = submit(&vault, &first_ref, true);
+        assert!(
+            apply(
+                &mut vault,
+                &keys,
+                Action::Purge {
+                    targets: vec![target(&trash[0]), target(&replacement)],
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(vault.deleted().len(), 2);
+
+        let result = apply(
+            &mut vault,
+            &keys,
+            Action::Purge {
+                targets: trash.iter().map(target).collect(),
+            },
+        )
+        .unwrap();
+        assert_eq!(result["count"], 2);
+        assert!(result["warning"].is_null());
+        assert!(vault.deleted().is_empty());
+        assert_eq!(vault.find(&first_ref).unwrap().id, replacement.id);
+        for entry in trash {
+            assert!(!dir.join("entries").join(entry.id.to_string()).exists());
+        }
+        for suffix in ["age", "json"] {
+            assert!(
+                !dir.join("pending")
+                    .join(format!("{pending}.{suffix}"))
+                    .exists()
+            );
+        }
+        let candidates = vault.pending().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, replacement_pending);
+        assert!(vault.verify(Some(&keys.age)).unwrap().problems.is_empty());
+        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert_eq!(audit.matches("\"event\":\"trash.purge\"").count(), 2);
     }
 
     #[test]

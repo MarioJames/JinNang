@@ -1039,7 +1039,10 @@ fn unlock_for_write(vault: &mut Vault, dir: &Path) -> Result<KeyMaterial> {
 fn purge_expired(vault: &mut Vault, keys: &KeyMaterial) {
     match vault.purge_expired(keys, time::OffsetDateTime::now_utc()) {
         Ok(purged) => {
-            for r in &purged {
+            for error in &purged.cleanup_errors {
+                eprintln!("jinnang: warning: purging expired trash failed: {error:#}");
+            }
+            for r in &purged.entries {
                 if let Err(e) = audit_delete(vault, "trash.expire", r) {
                     eprintln!("jinnang: warning: {e:#}");
                 }

@@ -46,7 +46,20 @@
           <kbd aria-hidden="true">Ctrl+F</kbd>
         </div>
       </div>
-      <div class="list-heading"><span>凭证</span><span id="result-count"></span></div>
+      <div class="list-heading">
+        <div class="list-heading-label">
+          <input type="checkbox" id="select-all" class="select-box" aria-label="全选当前结果" disabled>
+          <span>凭证</span>
+        </div>
+        <span id="result-count"></span>
+      </div>
+      <div class="batch-bar" id="batch-bar" hidden>
+        <span id="batch-count" role="status"></span>
+        <div class="actions">
+          <button class="button secondary" id="clear-selection">取消选择</button>
+          <button class="button danger" id="batch-action"></button>
+        </div>
+      </div>
       <div class="list-scroll">
         <p class="status" id="list-status" role="status">正在读取凭证库…</p>
         <ul id="entries"></ul>

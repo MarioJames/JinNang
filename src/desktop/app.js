@@ -26,12 +26,16 @@ const titles = {
   rotate: ['替换凭证值', '保存新版本', '新版本已保存'],
   delete: ['移入回收站', '移入回收站', '凭证已移入回收站'],
   restore: ['恢复凭证', '恢复凭证', '凭证已恢复'],
+  batch_delete: ['批量移入回收站', '移入回收站'],
+  purge: ['彻底删除凭证', '彻底删除'],
 };
 
 let currentTab = 'all';
 let detailOpen = false;
 let snapshot;
 let selected;
+let visibleEntries = [];
+const marked = new Set();
 let modal;
 let loading = false;
 let toastTimer;
@@ -95,6 +99,7 @@ async function refresh(preferred = selected) {
   if (loading) return;
   loading = true;
   byId('refresh').disabled = true;
+  marked.clear();
   notice('');
   try {
     const reply = await call({ action: 'list' });
@@ -173,7 +178,7 @@ function copyButton(entry, list = false) {
   copy.prepend(icon);
   copy.setAttribute('aria-keyshortcuts', 'Control+Shift+C');
   copy.title = '复制引用（Ctrl+Shift+C）';
-  if (list) copy.setAttribute('aria-label', `复制引用 ${entry.ref}`);
+  if (list) copy.setAttribute('aria-label', `复制 ${nameOf(entry)} 的引用`);
   return copy;
 }
 
@@ -186,16 +191,35 @@ function entryRow(entry, isTrash) {
     if (!byId('list-panel').getClientRects().length) byId('detail-heading').focus();
   });
   pick.dataset.entryId = entry.id;
-  pick.setAttribute('aria-label', entry.ref);
+  pick.setAttribute('aria-label', nameOf(entry));
   pick.setAttribute('aria-pressed', String(entry.id === selected));
-  const label = node('span', 'entry-label');
-  label.append(node('span', 'entry-name', nameOf(entry)), node('span', 'entry-ref ref', entry.ref));
-  if (isTrash) label.append(node('span', 'entry-ref', `移入时间 ${formatDate(entry.updated_at)}`));
-  pick.append(typeMark(entry.type), label);
+  const check = node('input', 'select-box');
+  check.type = 'checkbox';
+  check.dataset.selectionId = entry.id;
+  check.setAttribute('aria-label', `选择 ${nameOf(entry)}`);
+  check.addEventListener('change', () => {
+    if (check.checked) marked.add(entry.id);
+    else marked.delete(entry.id);
+    updateSelection();
+  });
+  pick.append(typeMark(entry.type), node('span', 'entry-name', nameOf(entry)));
   row.classList.toggle('selected', entry.id === selected);
-  row.append(pick);
+  row.append(check, pick);
   if (!isTrash) row.append(copyButton(entry, true));
   return row;
+}
+
+function updateSelection() {
+  const all = byId('select-all');
+  for (const item of byId('entries').querySelectorAll('[data-selection-id]')) {
+    item.checked = marked.has(item.dataset.selectionId);
+  }
+  all.disabled = !visibleEntries.length;
+  all.checked = visibleEntries.length > 0 && marked.size === visibleEntries.length;
+  all.indeterminate = marked.size > 0 && !all.checked;
+  byId('batch-bar').hidden = !marked.size;
+  byId('batch-count').textContent = `已选 ${marked.size} 项`;
+  byId('batch-action').textContent = currentTab === 'trash' ? '彻底删除' : '批量移入回收站';
 }
 
 function placeholder(title, message) {
@@ -227,6 +251,10 @@ function render() {
     return words.every((word) => searchable.includes(word));
   });
 
+  visibleEntries = entries;
+  const visibleIds = new Set(entries.map((entry) => entry.id));
+  for (const id of marked) if (!visibleIds.has(id)) marked.delete(id);
+
   const record = selected === null ? undefined : entries.find((entry) => entry.id === selected) ?? entries[0];
   if (selected !== null) selected = record?.id;
   if (!record) detailOpen = false;
@@ -239,6 +267,7 @@ function render() {
   const offset = scroll.scrollTop;
   el.replaceChildren();
   for (const entry of entries) el.append(entryRow(entry, isTrash));
+  updateSelection();
   scroll.scrollTop = offset;
   if (focused) el.querySelector(`[data-entry-id="${focused}"]`)?.focus({ preventScroll: true });
 
@@ -286,12 +315,9 @@ function showDetail(entry, isTrash) {
   caption.append(heading, node('span', 'identity-type', typeNames[entry.type]));
   const title = node('div', 'identity-title');
   title.append(typeMark(entry.type), caption);
+  if (!isTrash) title.append(copyButton(entry));
   identity.append(title);
   if (entry.description) identity.append(node('p', 'description', entry.description));
-  const reference = node('div', 'reference-strip');
-  reference.append(node('code', 'ref', entry.ref));
-  if (!isTrash) reference.append(copyButton(entry));
-  identity.append(reference);
   if (Object.keys(entry.labels).length) {
     const tags = node('div', 'tags');
     for (const pair of Object.entries(entry.labels)) tags.append(node('span', 'chip', pair.join('=')));
@@ -325,7 +351,9 @@ function showDetail(entry, isTrash) {
     ? `可恢复至 ${formatDate(entry.purge_after)}`
     : `更新于 ${formatDate(entry.updated_at)}`);
   const versionInfo = node('div', 'version-info');
-  versionInfo.append(versions, date);
+  versionInfo.append(versions);
+  if (isTrash) versionInfo.append(node('p', 'help', `移入时间 ${formatDate(entry.updated_at)}`));
+  versionInfo.append(date);
   content.append(section('版本记录', versionInfo));
   byId('detail').replaceChildren(bar, content, detailActions(entry, isTrash));
 }
@@ -528,28 +556,41 @@ function rotationFields(root, entry) {
   };
 }
 
-function openEditor(action, entry) {
+function targetFor(entry) {
+  return { id: entry.id, reference: entry.ref, version: entry.version, updated_at: entry.updated_at };
+}
+
+function openEditor(action, entry, entries = []) {
   const root = byId('form-body');
   root.replaceChildren();
   byId('unlock').hidden = true;
   byId('passphrase').value = '';
   byId('passphrase').required = false;
   editorError('');
-  const target = entry && { id: entry.id, reference: entry.ref, version: entry.version, updated_at: entry.updated_at };
+  const target = entry && targetFor(entry);
   const [title, save] = titles[action];
   byId('editor-title').textContent = title;
   byId('save-editor').textContent = save;
-  byId('save-editor').className = `button ${action === 'delete' ? 'danger' : 'primary'}`;
+  byId('save-editor').className = `button ${['delete', 'batch_delete', 'purge'].includes(action) ? 'danger' : 'primary'}`;
   let payload;
   if (action === 'create' || action === 'edit') {
     const details = detailsForm(root, entry);
     const fields = action === 'create' ? creationFields(root) : () => ({});
     payload = () => ({ details: details(), ...fields() });
   } else if (action === 'rotate') {
-    root.append(node('p', 'ref', entry.ref));
+    root.append(node('p', 'confirmation-name', nameOf(entry)));
     payload = rotationFields(root, entry);
+  } else if (entries.length) {
+    const purge = action === 'purge';
+    root.append(node('p', purge ? 'danger-description' : 'help', purge
+      ? `将彻底删除以下 ${entries.length} 项凭证及其历史版本。删除后无法从回收站恢复。`
+      : `将以下 ${entries.length} 项凭证移入回收站，可在 7 天内恢复。`));
+    const list = node('ul', 'batch-confirmation');
+    for (const item of entries) list.append(node('li', '', nameOf(item)));
+    root.append(list);
+    payload = () => ({ targets: entries.map(targetFor) });
   } else {
-    root.append(node('p', 'ref', entry.ref), node('p', action === 'delete' ? 'danger-description' : 'help',
+    root.append(node('p', 'confirmation-name', nameOf(entry)), node('p', action === 'delete' ? 'danger-description' : 'help',
       action === 'delete'
         ? '移入后，使用此引用的命令将无法找到凭证。你可以在 7 天内从回收站恢复。'
         : '恢复后，使用此引用的命令可以再次找到凭证。'));
@@ -573,7 +614,7 @@ function busy(value) {
   byId('close-editor').disabled = value;
   byId('cancel-editor').disabled = value;
   byId('save-editor').disabled = value;
-  byId('save-editor').textContent = value ? '正在保存…' : titles[modal.action][1];
+  byId('save-editor').textContent = value ? '正在处理…' : titles[modal.action][1];
 }
 
 async function saveEditor(event) {
@@ -603,14 +644,21 @@ async function saveEditor(event) {
       return;
     }
     const action = modal.action;
+    const batch = action === 'batch_delete' || action === 'purge';
     byId('editor').close();
     if (action === 'restore' || (action === 'create' && data.ty !== currentTab)) {
       changeTab('all', false);
     }
     if (action === 'restore' || action === 'create' || action === 'edit') byId('search').value = '';
-    detailOpen = action !== 'delete';
+    detailOpen = !batch && action !== 'delete';
     await refresh(reply.data.id);
-    toast(reply.data.warning ?? titles[action][2]);
+    const message = batch
+      ? action === 'purge'
+        ? `已彻底删除 ${reply.data.count} 项凭证`
+        : `已将 ${reply.data.count} 项凭证移入回收站`
+      : titles[action][2];
+    toast(reply.data.warning ?? message);
+    if (batch) (byId('select-all').disabled ? byId('search') : byId('select-all')).focus();
   } catch (error) {
     if (modal) busy(false);
     editorError(error instanceof Error && error.message === '同一个字段名称只能填写一次。'
@@ -621,6 +669,7 @@ async function saveEditor(event) {
 function changeTab(tab, update = true) {
   if ((currentTab === 'trash') !== (tab === 'trash')) byId('search').value = '';
   currentTab = tab;
+  marked.clear();
   selected = undefined;
   detailOpen = false;
   byId('entries').parentElement.scrollTop = 0;
@@ -705,6 +754,20 @@ byId('cancel-editor').addEventListener('click', () => editor.close());
 byId('close-editor').addEventListener('click', () => editor.close());
 byId('add').addEventListener('click', () => openEditor('create'));
 byId('refresh').addEventListener('click', () => refresh());
+byId('select-all').addEventListener('change', (event) => {
+  marked.clear();
+  if (event.target.checked) for (const entry of visibleEntries) marked.add(entry.id);
+  updateSelection();
+});
+byId('clear-selection').addEventListener('click', () => {
+  marked.clear();
+  updateSelection();
+  byId('select-all').focus();
+});
+byId('batch-action').addEventListener('click', () => {
+  const entries = visibleEntries.filter((entry) => marked.has(entry.id));
+  if (entries.length) openEditor(currentTab === 'trash' ? 'purge' : 'batch_delete', undefined, entries);
+});
 byId('search').addEventListener('input', () => {
   if (selected === null) selected = undefined;
   byId('entries').parentElement.scrollTop = 0;
