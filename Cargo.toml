@@ -30,3 +30,10 @@ zeroize = { version = "1.9.1", features = ["serde"] }
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
 tempfile = "3.27.0"
+
+[features]
+desktop = ["dep:gtk", "dep:wry"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18.2", optional = true }
+wry = { version = "0.54.3", default-features = false, features = ["os-webview", "protocol"], optional = true }

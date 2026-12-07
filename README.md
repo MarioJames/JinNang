@@ -65,6 +65,23 @@ JINNANG_VERSION="$release_tag" bash jinnang-install.sh
 cargo install --locked --path .
 ```
 
+### 桌面端
+
+Linux 桌面版与命令行使用同一个凭证库。列表和详情以引用的最后一段显示凭证名称，可通过搜索和复制按钮使用完整的 `jn://` 引用。勾选多条凭证可批量移入回收站，回收站支持确认后彻底删除所选凭证及其历史版本。
+
+桌面版需要 GTK 3 和 WebKitGTK 4.1 的开发库（Debian / Ubuntu 的 `libgtk-3-dev` 和 `libwebkit2gtk-4.1-dev`）。在仓库目录中构建和启动：
+
+```sh
+cargo build --locked --features desktop
+./target/debug/jinnang gui
+```
+
+也可以从源码执行 `cargo install --locked --path . --features desktop`，之后使用 `jinnang gui`。桌面版由这一构建选项启用，自动发布的静态包提供命令行版。
+
+在窗口中按 `Ctrl+F` 聚焦搜索，按方向键浏览结果，按 `Enter` 打开详情。使用 `Ctrl+Shift+C` 复制当前凭证引用，或用 `Ctrl+E` 编辑资料。
+
+桌面版读取现有库，首次使用时按下文运行 `jinnang init` 创建凭证库。若有多个库，可用 `jinnang --vault /path/to/vault gui` 选择。修改时优先使用已有的免交互解锁配置，也可在窗口中输入主口令。凭证详情仅显示公开字段和受保护字段的名称，已有文件字段可继续通过命令行更新。
+
 ### 自动发布
 
 PR 会执行格式、Clippy、安装脚本检查，以及 Linux x86_64 / ARM64 的测试和 release 构建。合入 `main` 后，同样的检查全部通过才会创建 `main-<完整提交SHA>` GitHub Release，并标为 Latest。Release 包含两个架构的 `.tar.gz`、`install.sh` 和 `SHA256SUMS`，只使用 GitHub 自带的 `GITHUB_TOKEN`，不需要配置发布密钥。
@@ -201,7 +218,7 @@ ln -s ~/.agents/skills/jinnang ~/.claude/skills/jinnang  # Claude Code
 
 ### 删除
 
-删除一律先进回收站：`ls`、`find`、`run` 不再可见，密文保留，7 天内可用 `jinnang trash restore` 恢复，名称可以先被新条目使用（恢复时若名称已被占用则拒绝，需先 `mv`）。超过 7 天的条目在之后任意一次写操作（`set`、`gen`、`rotate`、`rm`、`label` 等）解锁时自动硬删除：清单记录、全部版本密文和该条目的 pending 候选一并移除，并写入审计事件 `trash.expire`。没有常驻进程，因此清除发生在到期后的下一次写操作；清除失败只给出警告，不影响本次写入。
+删除活动凭证时先移入回收站：`ls`、`find`、`run` 不再可见，密文保留，7 天内可用 `jinnang trash restore` 恢复，名称可以先被新条目使用（恢复时若名称已被占用则拒绝，需先 `mv`）。桌面端也可选中回收站条目，确认后立即删除并写入 `trash.purge` 审计事件。超过 7 天的条目在之后任意一次写操作（`set`、`gen`、`rotate`、`rm`、`label` 等）解锁时自动硬删除：清单记录、全部版本密文和该条目的 pending 候选一并移除，并写入审计事件 `trash.expire`。没有常驻进程，因此清除发生在到期后的下一次写操作；清除失败只给出警告，不影响本次写入。
 
 ## 安全边界（M1）
 

@@ -1,3 +1,6 @@
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+mod desktop;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -95,6 +98,9 @@ impl Target {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the local desktop vault manager (requires a build with the desktop feature)
+    Gui,
+
     /// Create a vault and write its offline recovery kit
     Init {
         /// Where to write the recovery kit (must not exist). Keep it offline.
@@ -404,6 +410,14 @@ fn run(cli: Cli) -> Result<()> {
     };
     let dir = vault_dir(&cli.vault)?;
     match command {
+        Command::Gui => {
+            #[cfg(all(feature = "desktop", target_os = "linux"))]
+            desktop::open(&dir)?;
+            #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+            bail!(
+                "the desktop window requires Linux and a build with `cargo build --features desktop`"
+            );
+        }
         Command::Init {
             recovery_kit,
             self_held,
@@ -1025,7 +1039,10 @@ fn unlock_for_write(vault: &mut Vault, dir: &Path) -> Result<KeyMaterial> {
 fn purge_expired(vault: &mut Vault, keys: &KeyMaterial) {
     match vault.purge_expired(keys, time::OffsetDateTime::now_utc()) {
         Ok(purged) => {
-            for r in &purged {
+            for error in &purged.cleanup_errors {
+                eprintln!("jinnang: warning: purging expired trash failed: {error:#}");
+            }
+            for r in &purged.entries {
                 if let Err(e) = audit_delete(vault, "trash.expire", r) {
                     eprintln!("jinnang: warning: {e:#}");
                 }
