@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Jinnang 锦囊</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="/icon.png" alt="" width="36" height="36">
+      <div><span>Jinnang</span><small>锦囊</small></div>
+    </div>
+    <nav class="vault-nav" aria-label="凭证库">
+      <button id="active-tab" class="nav-item" data-view="all" aria-current="page">
+        <span class="nav-symbol vault-symbol" aria-hidden="true"></span>
+        全部凭证<span class="nav-count" id="active-count"></span>
+      </button>
+      <div class="nav-group" id="type-group" hidden>
+        <h2>凭证类型</h2>
+        <div id="type-nav"></div>
+      </div>
+      <button id="trash-tab" class="nav-item" data-view="trash">
+        <span class="nav-symbol trash-symbol" aria-hidden="true"></span>
+        回收站<span class="nav-count" id="trash-count"></span>
+      </button>
+    </nav>
+  </aside>
+  <main id="workspace" class="workspace">
+    <section class="list-panel" id="list-panel" aria-label="凭证列表">
+      <header class="workspace-header">
+        <h1 id="section-title">全部凭证</h1>
+        <div class="actions">
+          <button class="button secondary" id="refresh">刷新</button>
+          <button class="button primary" id="add" aria-label="新建凭证" hidden><span aria-hidden="true">＋</span> 新建</button>
+        </div>
+      </header>
+      <div id="notice" class="notice" role="alert" hidden></div>
+      <div class="toolbar">
+        <div class="search-box">
+          <span class="search-icon" aria-hidden="true"></span>
+          <input type="search" id="search" placeholder="搜索引用、标签或用途" aria-label="搜索凭证" aria-keyshortcuts="Control+F" autocomplete="off" spellcheck="false">
+          <kbd aria-hidden="true">Ctrl+F</kbd>
+        </div>
+      </div>
+      <div class="list-heading"><span>凭证</span><span id="result-count"></span></div>
+      <div class="list-scroll">
+        <p class="status" id="list-status" role="status">正在读取凭证库…</p>
+        <ul id="entries"></ul>
+      </div>
+    </section>
+    <section class="detail-panel" id="detail" aria-label="凭证详情"></section>
+  </main>
+  <div class="notice-toast" id="toast" role="status" hidden></div>
+
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form autocomplete="off" id="editor-form">
+      <header class="modal-header">
+        <h2 id="editor-title"></h2>
+        <button class="icon-button" type="button" id="close-editor" aria-label="关闭">×</button>
+      </header>
+      <div class="modal-body">
+        <fieldset id="editor-fields">
+          <div id="form-body"></div>
+        </fieldset>
+      </div>
+      <label id="unlock" hidden>
+        <span>凭证库主口令</span>
+        <input id="passphrase" type="password" autocomplete="off" aria-describedby="form-error">
+      </label>
+      <p class="form-error" id="form-error" role="alert" hidden></p>
+      <footer class="modal-footer">
+        <button class="button secondary" type="button" id="cancel-editor">取消</button>
+        <button class="button primary" type="submit" id="save-editor">保存</button>
+      </footer>
+    </form>
+  </dialog>
+</body>
+</html>

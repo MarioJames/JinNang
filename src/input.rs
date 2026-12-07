@@ -37,17 +37,22 @@ fn passphrase_from_file() -> Result<Option<SecretString>> {
     Ok(Some(SecretString::from(raw.to_string())))
 }
 
+/// Unlock material configured for this vault, without prompting for input.
+pub fn stored_passphrase(dir: &Path) -> Result<Option<SecretString>> {
+    match passphrase_from_file()? {
+        Some(passphrase) => Ok(Some(passphrase)),
+        None => crate::seal::load(dir),
+    }
+}
+
 /// Passphrase for the vault at `dir`, from (in order) `JINNANG_PASSPHRASE_FILE`, the
 /// passphrase sealed by `jinnang unlock enroll`, or the controlling terminal.
 /// `None` when none is available. Callers never pass the passphrase themselves.
 pub fn try_passphrase(dir: &Path, prompt: &str) -> Result<Option<SecretString>> {
-    if let Some(p) = passphrase_from_file()? {
-        return Ok(Some(p));
+    match stored_passphrase(dir)? {
+        Some(passphrase) => Ok(Some(passphrase)),
+        None => typed_passphrase(prompt),
     }
-    if let Some(p) = crate::seal::load(dir)? {
-        return Ok(Some(p));
-    }
-    typed_passphrase(prompt)
 }
 
 /// Passphrase typed by a human (or `JINNANG_PASSPHRASE_FILE`), never the sealed one.

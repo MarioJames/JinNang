@@ -332,6 +332,10 @@ impl Vault {
         Ok(f)
     }
 
+    pub fn is_initialized(dir: &Path) -> Result<bool> {
+        Ok(dir.join(VAULT_FILE).try_exists()?)
+    }
+
     /// Opens and verifies a vault: manifest signature, binding to `vault.json`, and the
     /// locally pinned trust state (signing key and highest seen manifest seq).
     pub fn open(dir: &Path, exclusive: bool) -> Result<Self> {
@@ -885,6 +889,30 @@ impl Vault {
         }
         let mut manifest = self.manifest.clone();
         let e = Self::live_mut(&mut manifest, entry_ref)?;
+        e.description = description;
+        e.updated_at = now();
+        self.commit(keys, manifest)
+    }
+
+    /// Replaces the entry's metadata as one signed update, without changing its ciphertext.
+    pub fn edit_details(
+        &mut self,
+        keys: &KeyMaterial,
+        entry_ref: &EntryRef,
+        name: EntryRef,
+        labels: Labels,
+        description: Option<String>,
+    ) -> Result<()> {
+        if &name != entry_ref {
+            ensure!(self.find(&name).is_none(), "{name} already exists");
+        }
+        if let Some(d) = &description {
+            check_description(d)?;
+        }
+        let mut manifest = self.manifest.clone();
+        let e = Self::live_mut(&mut manifest, entry_ref)?;
+        e.entry_ref = name;
+        e.labels = labels;
         e.description = description;
         e.updated_at = now();
         self.commit(keys, manifest)

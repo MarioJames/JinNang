@@ -65,6 +65,23 @@ JINNANG_VERSION="$release_tag" bash jinnang-install.sh
 cargo install --locked --path .
 ```
 
+### 桌面端
+
+Linux 桌面版与命令行使用同一个凭证库。你可以在窗口中录入和查找凭证、复制 `jn://` 引用、编辑资料、替换字段值，以及恢复回收站里的条目。
+
+桌面版需要 GTK 3 和 WebKitGTK 4.1 的开发库（Debian / Ubuntu 的 `libgtk-3-dev` 和 `libwebkit2gtk-4.1-dev`）。在仓库目录中构建和启动：
+
+```sh
+cargo build --locked --features desktop
+./target/debug/jinnang gui
+```
+
+也可以从源码执行 `cargo install --locked --path . --features desktop`，之后使用 `jinnang gui`。桌面版由这一构建选项启用，自动发布的静态包提供命令行版。
+
+在窗口中按 `Ctrl+F` 聚焦搜索，按方向键浏览结果，按 `Enter` 打开详情。使用 `Ctrl+Shift+C` 复制当前凭证引用，或用 `Ctrl+E` 编辑资料。
+
+桌面版读取现有库，首次使用时按下文运行 `jinnang init` 创建凭证库。若有多个库，可用 `jinnang --vault /path/to/vault gui` 选择。修改时优先使用已有的免交互解锁配置，也可在窗口中输入主口令。凭证详情仅显示公开字段和受保护字段的名称，已有文件字段可继续通过命令行更新。
+
 ### 自动发布
 
 PR 会执行格式、Clippy、安装脚本检查，以及 Linux x86_64 / ARM64 的测试和 release 构建。合入 `main` 后，同样的检查全部通过才会创建 `main-<完整提交SHA>` GitHub Release，并标为 Latest。Release 包含两个架构的 `.tar.gz`、`install.sh` 和 `SHA256SUMS`，只使用 GitHub 自带的 `GITHUB_TOKEN`，不需要配置发布密钥。
