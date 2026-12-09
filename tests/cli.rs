@@ -550,6 +550,67 @@ fn run_injects_fields_redacts_output_and_audits() {
 }
 
 #[test]
+fn run_allows_vault_writes_while_the_child_is_active() {
+    let env = Env::new();
+    env.init();
+    assert!(env.set_dsn(DB_PASSWORD).ok);
+
+    // The child cannot exit until the nested write finishes.
+    let out = env
+        .cmd()
+        .args([
+            "run",
+            "jn://prod/acme/app-db",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s' '{"token":"fixture-token"}' |
+               timeout 15 "$1" --vault "$2" set jn://test/api --type api_token --stdin-json"#,
+            "sh",
+        ])
+        .arg(assert_cmd::cargo::cargo_bin!("jinnang"))
+        .arg(env.vault())
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "set inside run exited with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(run(env.cmd().args(["inspect", "jn://test/api"])).ok);
+}
+
+#[test]
+fn set_reports_a_busy_vault_and_can_be_retried() {
+    use rustix::fs::{FlockOperation, flock};
+
+    let env = Env::new();
+    env.init();
+    let lock = fs::File::open(env.vault().join(".lock")).unwrap();
+    flock(&lock, FlockOperation::LockShared).unwrap();
+    let args = [
+        "set",
+        "jn://test/api",
+        "--type",
+        "api_token",
+        "--stdin-json",
+    ];
+    let payload = r#"{"token":"fixture-token"}"#;
+    env.cmd()
+        .args(args)
+        .write_stdin(payload)
+        .timeout(std::time::Duration::from_secs(12))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("vault is busy"));
+
+    drop(lock);
+    env.cmd().args(args).write_stdin(payload).assert().success();
+}
+
+#[test]
 fn run_returns_after_child_exit_with_background_output_holders() {
     let env = Env::new();
     env.init();

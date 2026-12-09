@@ -404,13 +404,19 @@ pub fn run(
         .collect();
     let op = Uuid::new_v4();
     let caller = crate::store::submitter();
-    vault.audit(json!({
+    let mut audit = vault
+        .audit_log()
+        .context("audit log unavailable; refusing to run")?;
+    audit.append(json!({
         "event": "run.start", "operation_id": op, "ref": record.entry_ref.to_string(), "entry_id": record.id,
         "version": payload.header.version, "fields": used, "argv": logged_argv,
         "cwd": std::env::current_dir().ok().map(|p| p.display().to_string()),
         "caller": caller, "session": session_hints(), "redact": spec.redact,
     }))
     .context("audit log unavailable; refusing to run")?;
+    // The credential is loaded. Keep the audit file open, and let writers proceed
+    // while the child runs.
+    drop(vault);
 
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
@@ -433,8 +439,8 @@ pub fn run(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let _ = vault
-                .audit(json!({"event": "run.end", "operation_id": op, "error": "spawn failed"}));
+            let _ = audit
+                .append(json!({"event": "run.end", "operation_id": op, "error": "spawn failed"}));
             bail!("cannot start {}: {e}", argv[0]);
         }
     };
@@ -486,7 +492,7 @@ pub fn run(
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    vault.audit(json!({"event": "run.end", "operation_id": op, "exit_code": code, "redactions": redactions}))?;
+    audit.append(json!({"event": "run.end", "operation_id": op, "exit_code": code, "redactions": redactions}))?;
     Ok(code)
 }
 

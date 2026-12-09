@@ -14,7 +14,7 @@ use jinnang::input;
 use jinnang::refs::{EntryRef, Reference, valid_field_name};
 use jinnang::schema::{self, EntryType, Fields};
 use jinnang::selector::{self, Labels};
-use jinnang::store::{EntryRecord, Vault, check_description};
+use jinnang::store::{EntryRecord, Vault, VaultBusy, check_description};
 
 #[derive(Deserialize)]
 pub struct Message {
@@ -142,24 +142,34 @@ pub fn dispatch(dir: &Path, action: Action, passphrase: Option<Zeroizing<String>
         Err(_) => return error("无法访问凭证库。请检查凭证库的位置和访问权限。"),
     }
     let write = !matches!(action, Action::List);
-    let Ok(mut vault) = Vault::open(dir, write) else {
-        return error("无法验证或打开凭证库。请在终端运行 jinnang verify 检查凭证库。");
+    let unlock = if write {
+        Some(match passphrase {
+            Some(input) => (SecretString::from(input.to_string()), true),
+            None => match input::stored_passphrase(dir) {
+                Ok(Some(passphrase)) => (passphrase, false),
+                Ok(None) => return json!({ "status": "passphrase" }),
+                Err(_) => {
+                    return json!({
+                        "status": "passphrase",
+                        "message": "无法自动解锁凭证库，请输入主口令。"
+                    });
+                }
+            },
+        })
+    } else {
+        None
     };
-    if !write {
+    let mut vault = match Vault::open(dir, write) {
+        Ok(vault) => vault,
+        Err(err) if err.is::<VaultBusy>() => {
+            return error("凭证库正在被其他操作使用。请在该操作结束后重试。");
+        }
+        Err(_) => {
+            return error("无法验证或打开凭证库。请在终端运行 jinnang verify 检查凭证库。");
+        }
+    };
+    let Some((passphrase, manual)) = unlock else {
         return list(&vault);
-    }
-    let (passphrase, manual) = match passphrase {
-        Some(input) => (SecretString::from(input.to_string()), true),
-        None => match input::stored_passphrase(dir) {
-            Ok(Some(passphrase)) => (passphrase, false),
-            Ok(None) => return json!({ "status": "passphrase" }),
-            Err(_) => {
-                return json!({
-                    "status": "passphrase",
-                    "message": "无法自动解锁凭证库，请输入主口令。"
-                });
-            }
-        },
     };
     let Ok(keys) = vault.unlock(&passphrase) else {
         let message = if manual {

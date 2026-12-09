@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use age::secrecy::SecretString;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::json;
@@ -566,8 +567,8 @@ fn run(cli: Cli) -> Result<()> {
         Command::Pending { action } => pending(&dir, action)?,
         Command::Unlock { action } => match action {
             UnlockAction::Enroll { generate: false } => {
-                let vault = Vault::open(&dir, false)?;
                 let passphrase = input::human_passphrase("Vault passphrase: ")?;
+                let vault = Vault::open(&dir, false)?;
                 vault.unlock(&passphrase)?;
                 let file = jinnang::seal::enroll(&dir, &passphrase)?;
                 println!(
@@ -576,8 +577,9 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             UnlockAction::Enroll { generate: true } => {
+                let passphrase = input::passphrase(&dir, "Current vault passphrase: ")?;
                 let vault = Vault::open(&dir, true)?;
-                let keys = vault.unlock(&input::passphrase(&dir, "Current vault passphrase: ")?)?;
+                let keys = vault.unlock(&passphrase)?;
                 let new = jinnang::seal::generate()?;
                 // Seal and verify the new passphrase before the device key changes.
                 let staged = jinnang::seal::stage(&dir, &new)?;
@@ -593,9 +595,10 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             UnlockAction::Status => {
+                let passphrase = jinnang::seal::load(&dir)?;
                 let vault = Vault::open(&dir, false)?;
                 let file = jinnang::seal::path(&dir)?;
-                match jinnang::seal::load(&dir)? {
+                match passphrase {
                     None => println!(
                         "not enrolled: commands that decrypt need a terminal (run `jinnang unlock enroll`)"
                     ),
@@ -687,9 +690,10 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
+            let passphrase = input::passphrase(&dir, "Vault passphrase: ")?;
             let mut vault = Vault::open(&dir, true)?;
             ensure!(vault.find(&entry).is_some(), "{entry} does not exist");
-            let keys = unlock_for_write(&mut vault, &dir)?;
+            let keys = unlock_for_write(&mut vault, &passphrase)?;
             let labels = vault.relabel(&keys, &entry, set, &remove)?;
             println!("{entry} labels: {}", labels_str(&labels));
         }
@@ -699,9 +703,10 @@ fn run(cli: Cli) -> Result<()> {
             clear,
         } => {
             let entry = Reference::parse_entry(&reference)?;
+            let passphrase = input::passphrase(&dir, "Vault passphrase: ")?;
             let mut vault = Vault::open(&dir, true)?;
             ensure!(vault.find(&entry).is_some(), "{entry} does not exist");
-            let keys = unlock_for_write(&mut vault, &dir)?;
+            let keys = unlock_for_write(&mut vault, &passphrase)?;
             vault.describe(&keys, &entry, if clear { None } else { description })?;
             println!(
                 "{entry} description {}",
@@ -710,9 +715,10 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Mv { from, to } => {
             let (from, to) = (Reference::parse_entry(&from)?, Reference::parse_entry(&to)?);
+            let passphrase = input::passphrase(&dir, "Vault passphrase: ")?;
             let mut vault = Vault::open(&dir, true)?;
             ensure!(vault.find(&from).is_some(), "{from} does not exist");
-            let keys = unlock_for_write(&mut vault, &dir)?;
+            let keys = unlock_for_write(&mut vault, &passphrase)?;
             vault.rename(&keys, &from, &to)?;
             println!("renamed {from} -> {to}");
         }
@@ -755,9 +761,10 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Rm { reference } => {
             let entry = Reference::parse_entry(&reference)?;
+            let passphrase = input::passphrase(&dir, "Vault passphrase: ")?;
             let mut vault = Vault::open(&dir, true)?;
             ensure!(vault.find(&entry).is_some(), "{entry} does not exist");
-            let keys = unlock_for_write(&mut vault, &dir)?;
+            let keys = unlock_for_write(&mut vault, &passphrase)?;
             let id = vault.remove(&keys, &entry)?;
             let r = vault
                 .deleted()
@@ -772,12 +779,11 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Trash { action } => trash(&dir, action)?,
         Command::Verify { deep } => {
+            let passphrase = deep
+                .then(|| input::passphrase(&dir, "Vault passphrase: "))
+                .transpose()?;
             let vault = Vault::open(&dir, false)?;
-            let keys = if deep {
-                Some(vault.unlock(&input::passphrase(&dir, "Vault passphrase: ")?)?)
-            } else {
-                None
-            };
+            let keys = passphrase.as_ref().map(|p| vault.unlock(p)).transpose()?;
             let report = vault.verify(keys.as_ref().map(|k| &k.age))?;
             println!(
                 "vault {} seq {}: {} entries, {} versions{}",
@@ -979,6 +985,11 @@ fn submit(
     pending_only: bool,
     rotate: bool,
 ) -> Result<Option<EntryRecord>> {
+    let passphrase = if pending_only {
+        Ok(None)
+    } else {
+        input::try_passphrase(dir, "Vault passphrase (to activate): ")
+    };
     let mut vault = Vault::open(dir, true)?;
     let candidate = vault.submit(
         entry,
@@ -990,12 +1001,9 @@ fn submit(
         description,
         rotate,
     )?;
-    let passphrase = if pending_only {
-        None
-    } else {
-        input::try_passphrase(dir, "Vault passphrase (to activate): ")?
-    };
-    let Some(passphrase) = passphrase else {
+    let Some(passphrase) =
+        passphrase.with_context(|| format!("candidate {} left pending", candidate.id))?
+    else {
         println!(
             "{entry} v{} written as pending candidate {}; activate with `jinnang pending activate {}`",
             candidate.header.version, candidate.id, candidate.id
@@ -1029,8 +1037,8 @@ fn purge_after_str(e: &EntryRecord) -> String {
 }
 
 /// Unlocks for a write and first purges trash past its retention.
-fn unlock_for_write(vault: &mut Vault, dir: &Path) -> Result<KeyMaterial> {
-    let keys = vault.unlock(&input::passphrase(dir, "Vault passphrase: ")?)?;
+fn unlock_for_write(vault: &mut Vault, passphrase: &SecretString) -> Result<KeyMaterial> {
+    let keys = vault.unlock(passphrase)?;
     purge_expired(vault, &keys);
     Ok(keys)
 }
@@ -1090,9 +1098,10 @@ fn trash(dir: &Path, action: TrashAction) -> Result<()> {
             }
         }
         TrashAction::Restore { key } => {
+            let passphrase = input::passphrase(dir, "Vault passphrase: ")?;
             let mut vault = Vault::open(dir, true)?;
             let id = vault.find_deleted(&key)?.id;
-            let keys = unlock_for_write(&mut vault, dir)?;
+            let keys = unlock_for_write(&mut vault, &passphrase)?;
             let r = vault.restore_deleted(&keys, id)?;
             audit_delete(&vault, "trash.restore", &r)?;
             println!("restored {} v{}", r.entry_ref, r.current);
@@ -1110,6 +1119,7 @@ fn pending(dir: &Path, action: PendingAction) -> Result<()> {
             }
         }
         PendingAction::Activate { ids, all } => {
+            let passphrase = input::passphrase(dir, "Vault passphrase: ")?;
             let mut vault = Vault::open(dir, true)?;
             let ids: Vec<String> = if all {
                 vault.pending()?.into_iter().map(|p| p.id).collect()
@@ -1117,7 +1127,7 @@ fn pending(dir: &Path, action: PendingAction) -> Result<()> {
                 ids
             };
             ensure!(!ids.is_empty(), "nothing to activate");
-            let keys = unlock_for_write(&mut vault, dir)?;
+            let keys = unlock_for_write(&mut vault, &passphrase)?;
             let mut failed = 0;
             for id in ids {
                 match vault.activate(&keys, &id) {

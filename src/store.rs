@@ -13,6 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use age::secrecy::SecretString;
 use age::x25519;
@@ -37,6 +38,18 @@ const IDENTITY_FILE: &str = "identity.age";
 const MANIFEST_FILE: &str = "manifest.json";
 const LOCK_FILE: &str = ".lock";
 const AUDIT_FILE: &str = "audit.jsonl";
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub struct VaultBusy;
+
+impl std::fmt::Display for VaultBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("vault is busy: another Jinnang operation is using it; retry when it finishes")
+    }
+}
+
+impl std::error::Error for VaultBusy {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultMeta {
@@ -245,6 +258,25 @@ pub struct Vault {
     _lock: File,
 }
 
+pub(crate) struct AuditLog {
+    file: File,
+    vault_id: Uuid,
+}
+
+impl AuditLog {
+    pub(crate) fn append(&mut self, mut event: serde_json::Value) -> Result<()> {
+        event["ts"] = serde_json::Value::String(now());
+        event["vault_id"] = serde_json::json!(self.vault_id);
+        let mut line = serde_json::to_vec(&event)?;
+        line.push(b'\n');
+        self.file
+            .write_all(&line)
+            .context("cannot write audit log")?;
+        self.file.sync_data().context("cannot sync audit log")?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct PurgeReport {
     pub entries: Vec<EntryRecord>,
@@ -330,12 +362,24 @@ impl Vault {
             .open(dir.join(LOCK_FILE))
             .with_context(|| format!("cannot open vault lock in {}", dir.display()))?;
         let op = if exclusive {
-            FlockOperation::LockExclusive
+            FlockOperation::NonBlockingLockExclusive
         } else {
-            FlockOperation::LockShared
+            FlockOperation::NonBlockingLockShared
         };
-        flock(&f, op).context("cannot lock vault")?;
-        Ok(f)
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match flock(&f, op) {
+                Ok(()) => return Ok(f),
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(VaultBusy.into());
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+                Err(err) => return Err(err).context("cannot lock vault"),
+            }
+        }
     }
 
     pub fn is_initialized(dir: &Path) -> Result<bool> {
@@ -1110,20 +1154,21 @@ impl Vault {
     }
 
     /// Appends one usage event to `<vault>/audit.jsonl` (no secret values).
-    pub fn audit(&self, mut event: serde_json::Value) -> Result<()> {
-        event["ts"] = serde_json::Value::String(now());
-        event["vault_id"] = serde_json::json!(self.meta.vault_id);
-        let mut line = serde_json::to_vec(&event)?;
-        line.push(b'\n');
-        let mut f = OpenOptions::new()
+    pub fn audit(&self, event: serde_json::Value) -> Result<()> {
+        self.audit_log()?.append(event)
+    }
+
+    pub(crate) fn audit_log(&self) -> Result<AuditLog> {
+        let file = OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
             .open(self.dir.join(AUDIT_FILE))
             .context("cannot open audit log")?;
-        f.write_all(&line).context("cannot write audit log")?;
-        f.sync_data().context("cannot sync audit log")?;
-        Ok(())
+        Ok(AuditLog {
+            file,
+            vault_id: self.meta.vault_id,
+        })
     }
 
     /// Checks every stored version against the manifest. With an identity it also
