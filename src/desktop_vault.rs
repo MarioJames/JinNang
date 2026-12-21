@@ -1025,7 +1025,7 @@ mod pam_impl {
                         if !buf.is_null() {
                             std::ptr::copy_nonoverlapping(
                                 state.password.as_ptr(),
-                                buf as *mut u8,
+                                buf.cast::<u8>(),
                                 len,
                             );
                             *buf.add(len) = 0;
