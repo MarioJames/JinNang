@@ -78,8 +78,47 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  desktop:
+    name: Desktop (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev desktop-file-utils
+      - run: cargo clippy --locked --features desktop --all-targets -- -D warnings
+      - run: cargo test --locked --features desktop
+      - run: cargo build --locked --release --features desktop --bin jinnang-gui
+      - name: Smoke-test and package jinnang-gui
+        run: |
+          target/release/jinnang-gui --version
+          mkdir -p dist
+          tar -czf dist/jinnang-gui-${{ matrix.target }}.tar.gz -C target/release jinnang-gui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jinnang-gui-${{ matrix.target }}
+          path: dist/jinnang-gui-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   release:
-    needs: [check, native]
+    needs: [check, native, desktop]
     if: >-
       github.repository == 'MarioJames/JinNang' &&
       github.ref == 'refs/heads/main' &&
@@ -114,8 +153,14 @@ jobs:
           curl -fsSLo jinnang-install.sh https://github.com/MarioJames/JinNang/releases/latest/download/install.sh && bash jinnang-install.sh
           \`\`\`
 
+          安装桌面端（同时安装 \`jinnang-gui\` 并注册系统应用菜单和图标，需要 GTK 3 与 WebKitGTK 4.1 运行库）：
+
+          \`\`\`sh
+          curl -fsSLo jinnang-install.sh https://github.com/MarioJames/JinNang/releases/latest/download/install.sh && bash jinnang-install.sh --gui
+          \`\`\`
+
           默认安装到 \`~/.local/bin\`。指定本次构建：在安装命令的 \`bash\` 前加 \`JINNANG_VERSION=$tag\`。
-          二进制静态链接 musl，安装前自动校验 SHA-256。Cargo 版本来自 Cargo.toml，构建身份以 release tag 和提交为准。
+          命令行二进制静态链接 musl，桌面端二进制按对应架构的 gnu 目标构建；安装前自动校验 SHA-256。Cargo 版本来自 Cargo.toml，构建身份以 release tag 和提交为准。
           EOF
           gh release create "$tag" dist/* --draft --target "$GITHUB_SHA" \
             --title "$tag" --notes-file "$RUNNER_TEMP/release-notes.md"

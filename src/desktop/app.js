@@ -41,6 +41,13 @@ let loading = false;
 let toastTimer;
 let requestId = 0;
 const pending = new Map();
+let viewState = emptyViewState();
+let viewRevision = 0;
+let versionRequest = 0;
+let authMode = 'system';
+let authBusy = false;
+let authPending = [];
+let authTrigger = null;
 
 function call(action) {
   return new Promise((resolve, reject) => {
@@ -98,9 +105,12 @@ function formatDate(value) {
 async function refresh(preferred = selected) {
   if (loading) return;
   loading = true;
+  const hadSnapshot = Boolean(snapshot);
   byId('refresh').disabled = true;
   marked.clear();
   notice('');
+  resetViewState();
+  if (hadSnapshot) render();
   try {
     const reply = await call({ action: 'list' });
     if (reply.status !== 'ok') {
@@ -185,6 +195,7 @@ function copyButton(entry, list = false) {
 function entryRow(entry, isTrash) {
   const row = node('li', 'entry-row');
   const pick = button('', 'entry', () => {
+    if (selected !== entry.id) resetViewState();
     selected = entry.id;
     detailOpen = true;
     render();
@@ -235,6 +246,7 @@ function render() {
   const filter = typeNames[currentTab] ? currentTab : '';
   byId('section-title').textContent = isTrash ? '回收站' : typeNames[filter] ?? '全部凭证';
   byId('add').hidden = isTrash || !snapshot;
+  renderAuthToggle();
   byId('search').disabled = !snapshot;
   renderNavigation();
 
@@ -276,17 +288,22 @@ function render() {
   if (record) {
     showDetail(record, isTrash);
   } else if (entries.length) {
+    resetViewState();
     placeholder('选择一条凭证', '选中左侧列表中的条目即可查看详情。');
   } else if (!snapshot) {
+    resetViewState();
     status.textContent = loading ? '正在读取凭证库…' : '暂无可显示的条目';
     placeholder('凭证库未就绪', '打开凭证库后可查看详情。');
   } else if (words.length || filter) {
+    resetViewState();
     status.textContent = words.length ? '没有匹配的凭证' : '此类型下没有凭证';
     placeholder('没有可查看的条目', '在列表中搜索或选择其他凭证类型。');
   } else if (isTrash) {
+    resetViewState();
     status.textContent = '回收站为空';
     placeholder('没有可恢复的凭证', '移入回收站的凭证会保留 7 天。');
   } else {
+    resetViewState();
     status.textContent = '凭证库为空';
     placeholder('还没有凭证', '新建一条凭证后，即可复制引用交给 Agent 使用。');
   }
@@ -296,17 +313,300 @@ function closeDetail() {
   const previous = byId('entries').querySelector('[aria-pressed=true]')?.dataset.entryId;
   selected = null;
   detailOpen = false;
+  resetViewState();
   render();
   const row = previous && byId('entries').querySelector(`[data-entry-id="${previous}"]`);
   (row || byId('search')).focus({ preventScroll: true });
 }
 
+function emptyViewState() {
+  return { entryId: null, deleted: false, version: null, payload: null, visibleFields: new Set() };
+}
+
+function resetViewState() {
+  viewRevision += 1;
+  versionRequest += 1;
+  viewState = emptyViewState();
+}
+
+function ensureViewState(entry, isTrash) {
+  if (viewState.entryId !== entry.id || viewState.deleted !== isTrash || !entry.versions.includes(viewState.version)) {
+    viewRevision += 1;
+    versionRequest += 1;
+    viewState = {
+      entryId: entry.id,
+      deleted: isTrash,
+      version: entry.version,
+      payload: null,
+      visibleFields: new Set(),
+    };
+  }
+}
+
+function fieldLabel(key) {
+  return Object.hasOwn(fieldNames, key) ? fieldNames[key] : key;
+}
+
+function fieldSpec(type, key) {
+  return snapshot?.types?.find(({ id }) => id === type)?.fields?.find((spec) => spec.name === key);
+}
+
+function formatSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = bytes / 1024;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  const rounded = value >= 10 ? value.toFixed(0) : value.toFixed(1).replace(/\.0$/, '');
+  return `${rounded} ${units[index]}`;
+}
+
+async function requestReveal(entry, isTrash, version, onSuccess, trigger) {
+  const revision = viewRevision;
+  const requestVersion = version === entry.version ? null : version;
+  let reply;
+  try {
+    reply = await call({
+      action: 'reveal',
+      target: targetFor(entry),
+      version: requestVersion,
+      deleted: isTrash,
+    });
+  } catch {
+    toast('无法读取受保护内容，请稍后重试。');
+    return;
+  }
+  if (reply.status === 'auth_required') {
+    promptAuth(() => requestReveal(entry, isTrash, version, onSuccess, trigger), trigger);
+    return;
+  }
+  if (reply.status !== 'ok' || !reply.data?.fields) {
+    toast(reply.message ?? '无法读取受保护内容，请稍后重试。');
+    return;
+  }
+  if (revision !== viewRevision || selected !== entry.id
+    || viewState.entryId !== entry.id || viewState.deleted !== isTrash) return;
+  const payload = reply.data;
+  const payloadVersion = payload.version ?? version;
+  onSuccess(payload, payloadVersion);
+}
+
+function rerenderDetail(entry, isTrash, focus, scrollTop) {
+  const panel = byId('detail');
+  const scroller = panel.querySelector('.detail-content');
+  const offset = scrollTop !== undefined ? scrollTop : scroller?.scrollTop ?? 0;
+  showDetail(entry, isTrash);
+  const next = panel.querySelector('.detail-content');
+  if (next) next.scrollTop = offset;
+  if (!focus) return;
+  if (focus.banner) {
+    const banner = panel.querySelector('.history-banner');
+    if (banner) {
+      banner.focus({ preventScroll: true });
+      return;
+    }
+  }
+  if (focus.heading) {
+    const heading = byId('detail-heading');
+    if (heading) {
+      heading.focus({ preventScroll: true });
+      return;
+    }
+  }
+  for (const item of panel.querySelectorAll('button[data-field-key], button[data-version]')) {
+    if (focus.fieldKey !== undefined
+      && item.dataset.fieldKey === focus.fieldKey
+      && item.dataset.fieldAction === focus.fieldAction) {
+      item.focus({ preventScroll: true });
+      return;
+    }
+    if (focus.version !== undefined && item.dataset.version === String(focus.version)) {
+      item.focus({ preventScroll: true });
+      return;
+    }
+  }
+}
+
+function protectedDetailRow(entry, isTrash, key, fieldPayload) {
+  const row = node('div', 'detail-row');
+  const label = node('dt', '', fieldLabel(key));
+  if (Object.hasOwn(fieldNames, key)) label.append(node('code', 'field-key', key));
+  const value = node('dd', 'protected-value');
+  const isBinary = fieldPayload ? fieldPayload.kind === 'binary' : entry.binary_fields.includes(key);
+  if (isBinary) {
+    value.append(node('span', 'secret-mask', '受保护文件'));
+    if (fieldPayload?.kind === 'binary') value.append(node('span', 'help', formatSize(fieldPayload.size)));
+    const actions = node('div', 'field-actions');
+    const exportButton = button('导出保存', 'button secondary', () => {
+      exportField(entry, isTrash, key, exportButton);
+    });
+    exportButton.dataset.fieldKey = key;
+    exportButton.dataset.fieldAction = 'export';
+    actions.append(exportButton);
+    value.append(actions);
+  } else {
+    const revealed = viewState.visibleFields.has(key) && fieldPayload?.kind === 'text';
+    if (revealed) {
+      if (fieldPayload.multiline) value.append(node('pre', 'secret-block', fieldPayload.value));
+      else value.append(node('code', 'secret-value', fieldPayload.value));
+    } else {
+      const mask = node('span', 'secret-mask', '••••••••');
+      mask.setAttribute('aria-hidden', 'true');
+      value.append(mask, node('span', 'help', '受保护'));
+    }
+    const spec = fieldSpec(entry.type, key);
+    const multiline = Boolean(spec?.multiline)
+      || (fieldPayload?.kind === 'text' && fieldPayload.multiline === true);
+    const actions = node('div', 'field-actions');
+    const toggle = button(revealed ? '隐藏' : '显示', 'button secondary', () => {
+      toggleSecretField(entry, isTrash, key, revealed, toggle);
+    });
+    toggle.dataset.fieldKey = key;
+    toggle.dataset.fieldAction = 'toggle';
+    const copy = button('复制', 'button secondary', () => {
+      copySecretField(entry, isTrash, key, copy);
+    });
+    copy.dataset.fieldKey = key;
+    copy.dataset.fieldAction = 'copy';
+    actions.append(toggle, copy);
+    if (multiline) {
+      const exportButton = button('导出保存', 'button secondary', () => {
+        exportField(entry, isTrash, key, exportButton);
+      });
+      exportButton.dataset.fieldKey = key;
+      exportButton.dataset.fieldAction = 'export';
+      actions.append(exportButton);
+    }
+    value.append(actions);
+  }
+  row.append(label, value);
+  return row;
+}
+
+function toggleSecretField(entry, isTrash, key, revealed, trigger) {
+  if (revealed) {
+    viewState.visibleFields.delete(key);
+    rerenderDetail(entry, isTrash, { fieldKey: key, fieldAction: 'toggle' });
+    return;
+  }
+  if (viewState.payload?.fields) {
+    viewState.visibleFields.add(key);
+    rerenderDetail(entry, isTrash, { fieldKey: key, fieldAction: 'toggle' });
+    return;
+  }
+  const expectedVersion = viewState.version;
+  requestReveal(entry, isTrash, expectedVersion, (payload, payloadVersion) => {
+    if (viewState.entryId !== entry.id || viewState.deleted !== isTrash
+      || viewState.version !== expectedVersion) return;
+    viewState.payload = payload;
+    viewState.version = payloadVersion;
+    viewState.visibleFields.add(key);
+    rerenderDetail(entry, isTrash, { fieldKey: key, fieldAction: 'toggle' });
+  }, trigger);
+}
+
+function returnToCurrent(entry, isTrash) {
+  viewRevision += 1;
+  versionRequest += 1;
+  viewState.version = entry.version;
+  viewState.payload = null;
+  viewState.visibleFields.clear();
+  rerenderDetail(entry, isTrash, { heading: true }, 0);
+}
+
+function viewHistoricalVersion(entry, isTrash, version, trigger) {
+  const token = ++versionRequest;
+  viewRevision += 1;
+  requestReveal(entry, isTrash, version, (payload, payloadVersion) => {
+    if (token !== versionRequest) return;
+    viewState.version = payloadVersion;
+    viewState.payload = payload;
+    viewState.visibleFields.clear();
+    rerenderDetail(entry, isTrash, { banner: true }, 0);
+  }, trigger);
+}
+
+function selectVersion(entry, isTrash, version, trigger) {
+  if (version === viewState.version) return;
+  if (version === entry.version) returnToCurrent(entry, isTrash);
+  else viewHistoricalVersion(entry, isTrash, version, trigger);
+}
+
+async function copySecretField(entry, isTrash, key, trigger) {
+  const requestVersion = viewState.version === entry.version ? null : viewState.version;
+  let reply;
+  try {
+    reply = await call({
+      action: 'copy_secret',
+      target: targetFor(entry),
+      version: requestVersion,
+      field: key,
+      deleted: isTrash,
+    });
+  } catch {
+    toast('无法复制该字段，请稍后重试。');
+    return;
+  }
+  if (reply.status === 'auth_required') {
+    promptAuth(() => copySecretField(entry, isTrash, key, trigger), trigger);
+    return;
+  }
+  if (reply.status !== 'ok') {
+    toast(reply.message ?? '无法复制该字段，请稍后重试。');
+    return;
+  }
+  toast(`已复制 ${fieldLabel(key)}`);
+}
+
+async function exportField(entry, isTrash, key, trigger) {
+  const requestVersion = viewState.version === entry.version ? null : viewState.version;
+  let reply;
+  try {
+    reply = await call({
+      action: 'export_field',
+      target: targetFor(entry),
+      version: requestVersion,
+      field: key,
+      deleted: isTrash,
+    });
+  } catch {
+    toast('无法导出该字段，请稍后重试。');
+    return;
+  }
+  if (reply.status === 'auth_required') {
+    promptAuth(() => exportField(entry, isTrash, key, trigger), trigger);
+    return;
+  }
+  if (reply.status !== 'ok') {
+    toast(reply.message ?? '无法导出该字段，请稍后重试。');
+    return;
+  }
+  if (reply.data?.saved) toast(`已导出 ${fieldLabel(key)}`);
+}
+
 function showDetail(entry, isTrash) {
+  ensureViewState(entry, isTrash);
   const bar = node('header', 'detail-bar');
   bar.append(node('h2', '', '凭证详情'), button('返回列表', 'button secondary back-detail', closeDetail),
     button('关闭详情', 'button secondary close-detail', closeDetail));
 
   const content = node('div', 'detail-content');
+  const showingHistory = viewState.version !== entry.version;
+  const payload = viewState.payload;
+  if (showingHistory) {
+    const banner = node('div', 'history-banner');
+    banner.tabIndex = -1;
+    banner.append(
+      node('span', '', `正在查看历史版本 v${viewState.version}（只读）`),
+      button('返回当前版本', 'button secondary', () => returnToCurrent(entry, isTrash)),
+    );
+    content.append(banner);
+  }
+
   const identity = node('section', 'identity');
   const heading = node('h2', '', nameOf(entry));
   heading.id = 'detail-heading';
@@ -325,28 +625,56 @@ function showDetail(entry, isTrash) {
   }
   content.append(identity);
 
-  const publicFields = Object.entries(entry.public);
+  const publicFields = [];
+  if (showingHistory && payload?.fields) {
+    for (const [key, field] of Object.entries(payload.fields)) {
+      if (field?.secret) continue;
+      publicFields.push([key, field]);
+    }
+  } else {
+    for (const [key, value] of Object.entries(entry.public)) {
+      publicFields.push([key, { kind: entry.binary_fields.includes(key) ? 'binary' : 'text', value }]);
+    }
+  }
   if (publicFields.length) {
     const list = node('dl', 'detail-list');
-    for (const [key, value] of publicFields) {
-      addDetailRow(list, key, entry.binary_fields.includes(key) ? '文件' : value);
+    for (const [key, field] of publicFields) {
+      addDetailRow(list, key, field.kind === 'binary' ? '文件' : field.value);
     }
     content.append(section('公开字段', list));
   }
-  if (entry.secret_fields.length) {
+
+  const secretKeys = showingHistory && payload?.fields
+    ? Object.entries(payload.fields).filter(([, field]) => field?.secret).map(([key]) => key)
+    : entry.secret_fields;
+  if (secretKeys.length) {
     const list = node('dl', 'detail-list');
-    for (const key of entry.secret_fields) {
-      const mask = node('span', 'secret-mask', '••••••••');
-      mask.setAttribute('aria-hidden', 'true');
-      addDetailRow(list, key, entry.binary_fields.includes(key) ? '受保护文件' : '受保护', mask);
+    for (const key of secretKeys) {
+      list.append(protectedDetailRow(entry, isTrash, key, payload?.fields?.[key]));
     }
     content.append(section('受保护字段', list));
   }
 
   const versions = node('div', 'version-row');
-  versions.append(node('span', 'current-version ref', `v${entry.version}`), node('span', 'help', '当前版本'));
-  const history = entry.versions.filter((version) => version !== entry.version);
-  if (history.length) versions.append(node('span', 'history', `历史 ${history.map((version) => `v${version}`).join('、')}`));
+  if (entry.versions.length > 1) {
+    const versionList = node('div', 'version-buttons');
+    const ordered = [...entry.versions].sort((a, b) => b - a);
+    for (const version of ordered) {
+      const active = version === viewState.version;
+      const latest = version === entry.version;
+      const versionButton = button('', `button secondary version-button${active ? ' selected' : ''}`,
+        () => selectVersion(entry, isTrash, version, versionButton));
+      versionButton.append(node('span', '', `v${version}`));
+      if (latest) versionButton.append(node('span', 'version-current', '当前'));
+      versionButton.setAttribute('aria-pressed', String(active));
+      if (active) versionButton.setAttribute('aria-current', 'true');
+      versionButton.dataset.version = String(version);
+      versionList.append(versionButton);
+    }
+    versions.append(versionList);
+  } else {
+    versions.append(node('span', 'current-version ref', `v${entry.version}`), node('span', 'help', '当前版本'));
+  }
   const date = node('p', 'help', isTrash
     ? `可恢复至 ${formatDate(entry.purge_after)}`
     : `更新于 ${formatDate(entry.updated_at)}`);
@@ -560,6 +888,141 @@ function targetFor(entry) {
   return { id: entry.id, reference: entry.ref, version: entry.version, updated_at: entry.updated_at };
 }
 
+function renderAuthToggle() {
+  const toggle = byId('auth-toggle');
+  const ready = Boolean(snapshot);
+  toggle.hidden = !ready;
+  const unlocked = ready && Boolean(snapshot.auth?.unlocked);
+  toggle.textContent = unlocked ? '锁定查看' : '验证查看';
+  toggle.classList.toggle('unlocked', unlocked);
+}
+
+function setAuthError(text) {
+  const el = byId('auth-error');
+  el.textContent = text;
+  el.hidden = !text;
+}
+
+function setAuthBusy(value) {
+  authBusy = value;
+  byId('auth-secret').disabled = value;
+  byId('submit-auth').disabled = value;
+  byId('cancel-auth').disabled = value;
+  byId('close-auth').disabled = value;
+  byId('auth-mode-system').disabled = value;
+  byId('auth-mode-passphrase').disabled = value;
+  byId('submit-auth').textContent = value ? '正在验证…' : '验证';
+}
+
+function applyAuthMode() {
+  const systemAvailable = Boolean(snapshot?.auth?.system_auth_available);
+  if (!systemAvailable) authMode = 'passphrase';
+  byId('auth-modes').hidden = !systemAvailable;
+  const systemTab = byId('auth-mode-system');
+  const passphraseTab = byId('auth-mode-passphrase');
+  systemTab.setAttribute('aria-selected', String(authMode === 'system'));
+  passphraseTab.setAttribute('aria-selected', String(authMode === 'passphrase'));
+  systemTab.tabIndex = authMode === 'system' ? 0 : -1;
+  passphraseTab.tabIndex = authMode === 'passphrase' ? 0 : -1;
+  const username = snapshot?.auth?.username;
+  byId('auth-secret-label').textContent = authMode === 'system'
+    ? (username ? `本机登录密码（用户 ${username}）` : '本机登录密码')
+    : '凭证库主口令';
+  byId('auth-secret').placeholder = authMode === 'system'
+    ? '输入当前账户的登录密码'
+    : '输入凭证库主口令';
+}
+
+function openAuthDialog(action, trigger) {
+  if (action) authPending.push(action);
+  const dialog = byId('auth-dialog');
+  if (dialog.open) return;
+  authTrigger = trigger ?? document.activeElement;
+  authMode = snapshot?.auth?.system_auth_available ? 'system' : 'passphrase';
+  byId('auth-secret').value = '';
+  setAuthError('');
+  setAuthBusy(false);
+  applyAuthMode();
+  dialog.showModal();
+  byId('auth-secret').focus();
+}
+
+function switchAuthMode(mode) {
+  if (authBusy) return;
+  authMode = mode;
+  setAuthError('');
+  applyAuthMode();
+  byId('auth-secret').value = '';
+  byId('auth-secret').focus();
+}
+
+function promptAuth(retry, trigger) {
+  if (snapshot) {
+    if (!snapshot.auth) snapshot.auth = {};
+    snapshot.auth.unlocked = false;
+  }
+  renderAuthToggle();
+  openAuthDialog(retry, trigger ?? document.activeElement);
+}
+
+async function submitAuth(event) {
+  event.preventDefault();
+  if (authBusy) return;
+  const input = byId('auth-secret');
+  let secret = input.value;
+  input.value = '';
+  setAuthError('');
+  setAuthBusy(true);
+  let reply;
+  try {
+    reply = await call({ action: 'unlock', mode: authMode, secret });
+  } catch {
+    reply = { status: 'error', message: '无法完成验证，请稍后重试。' };
+  }
+  secret = '';
+  if (reply?.status === 'ok') {
+    if (snapshot) {
+      if (!snapshot.auth) snapshot.auth = {};
+      snapshot.auth.unlocked = true;
+    }
+    const callbacks = authPending.slice();
+    authPending = [];
+    setAuthBusy(false);
+    setAuthError('');
+    byId('auth-dialog').close();
+    renderAuthToggle();
+    for (const callback of callbacks) callback();
+    return;
+  }
+  setAuthBusy(false);
+  setAuthError(reply?.message || '验证未通过，请重试。');
+  input.focus();
+}
+
+async function lockView() {
+  const toggle = byId('auth-toggle');
+  resetViewState();
+  render();
+  toggle.disabled = true;
+  let reply;
+  try {
+    reply = await call({ action: 'lock' });
+  } catch {
+    reply = null;
+  }
+  toggle.disabled = false;
+  if (reply?.status !== 'ok') {
+    toast(reply?.message || '无法锁定查看权限，请稍后重试。');
+    return;
+  }
+  if (snapshot) {
+    if (!snapshot.auth) snapshot.auth = {};
+    snapshot.auth.unlocked = false;
+  }
+  renderAuthToggle();
+  toast('已锁定查看权限');
+}
+
 function openEditor(action, entry, entries = []) {
   const root = byId('form-body');
   root.replaceChildren();
@@ -672,6 +1135,7 @@ function changeTab(tab, update = true) {
   marked.clear();
   selected = undefined;
   detailOpen = false;
+  resetViewState();
   byId('entries').parentElement.scrollTop = 0;
   if (update) render();
 }
@@ -696,7 +1160,7 @@ function navigateResults(event) {
 }
 
 function workspaceShortcuts(event) {
-  if (editor.open || event.isComposing) return;
+  if (editor.open || authDialog.open || event.isComposing) return;
   const search = byId('search');
   const detail = byId('detail');
   if (event.key === 'Escape') {
@@ -752,6 +1216,35 @@ editor.addEventListener('close', () => {
 byId('editor-form').addEventListener('submit', saveEditor);
 byId('cancel-editor').addEventListener('click', () => editor.close());
 byId('close-editor').addEventListener('click', () => editor.close());
+const authDialog = byId('auth-dialog');
+authDialog.addEventListener('cancel', (event) => { if (authBusy) event.preventDefault(); });
+authDialog.addEventListener('close', () => {
+  if (authDialog.open) return;
+  byId('auth-secret').value = '';
+  setAuthError('');
+  authPending = [];
+  setAuthBusy(false);
+  const trigger = authTrigger;
+  authTrigger = null;
+  if (trigger?.isConnected) trigger.focus();
+});
+byId('auth-form').addEventListener('submit', submitAuth);
+byId('close-auth').addEventListener('click', () => authDialog.close());
+byId('cancel-auth').addEventListener('click', () => authDialog.close());
+byId('auth-mode-system').addEventListener('click', () => switchAuthMode('system'));
+byId('auth-mode-passphrase').addEventListener('click', () => switchAuthMode('passphrase'));
+byId('auth-modes').addEventListener('keydown', (event) => {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+  event.preventDefault();
+  const next = authMode === 'system' ? 'passphrase' : 'system';
+  switchAuthMode(next);
+  byId(next === 'system' ? 'auth-mode-system' : 'auth-mode-passphrase').focus();
+});
+byId('auth-toggle').addEventListener('click', () => {
+  if (!snapshot) return;
+  if (snapshot.auth?.unlocked) lockView();
+  else openAuthDialog(undefined, byId('auth-toggle'));
+});
 byId('add').addEventListener('click', () => openEditor('create'));
 byId('refresh').addEventListener('click', () => refresh());
 byId('select-all').addEventListener('change', (event) => {

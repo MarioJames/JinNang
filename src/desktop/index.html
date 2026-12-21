@@ -35,6 +35,7 @@
         <h1 id="section-title">全部凭证</h1>
         <div class="actions">
           <button class="button secondary" id="refresh">刷新</button>
+          <button class="button secondary" id="auth-toggle" hidden></button>
           <button class="button primary" id="add" aria-label="新建凭证" hidden><span aria-hidden="true">＋</span> 新建</button>
         </div>
       </header>
@@ -88,6 +89,31 @@
       <footer class="modal-footer">
         <button class="button secondary" type="button" id="cancel-editor">取消</button>
         <button class="button primary" type="submit" id="save-editor">保存</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="auth-dialog" aria-labelledby="auth-title">
+    <form autocomplete="off" id="auth-form">
+      <header class="modal-header">
+        <h2 id="auth-title">验证身份以查看受保护内容</h2>
+        <button class="icon-button" type="button" id="close-auth" aria-label="关闭">×</button>
+      </header>
+      <div class="modal-body auth-body">
+        <div class="mode-switch" id="auth-modes" role="tablist" aria-label="验证方式" hidden>
+          <button type="button" role="tab" id="auth-mode-system" aria-selected="true">本机登录密码</button>
+          <button type="button" role="tab" id="auth-mode-passphrase" aria-selected="false">凭证库主口令</button>
+        </div>
+        <label class="auth-field" for="auth-secret">
+          <span id="auth-secret-label">本机登录密码</span>
+          <input id="auth-secret" type="password" autocomplete="off" aria-describedby="auth-hint auth-error">
+        </label>
+        <p class="help auth-hint" id="auth-hint">验证通过后，在关闭窗口或手动锁定前无需重复输入。</p>
+      </div>
+      <p class="form-error" id="auth-error" role="alert" hidden></p>
+      <footer class="modal-footer">
+        <button class="button secondary" type="button" id="cancel-auth">取消</button>
+        <button class="button primary" type="submit" id="submit-auth">验证</button>
       </footer>
     </form>
   </dialog>

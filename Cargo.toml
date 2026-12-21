@@ -7,6 +7,15 @@ description = "Local credential vault for AI agents: agents hold jn:// reference
 license = "Apache-2.0"
 repository = "https://github.com/MarioJames/JinNang"
 
+[[bin]]
+name = "jinnang"
+path = "src/main.rs"
+
+[[bin]]
+name = "jinnang-gui"
+path = "src/bin/jinnang-gui.rs"
+required-features = ["desktop"]
+
 [dependencies]
 age = { version = "0.12.1", features = ["armor"] }
 anyhow = "1.0.104"

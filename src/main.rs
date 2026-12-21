@@ -1,10 +1,7 @@
-#[cfg(all(feature = "desktop", target_os = "linux"))]
-mod desktop;
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command as ProcessCommand, ExitCode};
 
 use age::secrecy::SecretString;
 use anyhow::{Context, Result, bail, ensure};
@@ -19,6 +16,7 @@ use jinnang::run;
 use jinnang::schema::{EntryType, Fields};
 use jinnang::selector::{self, Labels, Selector};
 use jinnang::store::{EntryRecord, PendingMeta, Vault};
+use jinnang::{audit_delete, entry_json, purge_after_str, purge_expired, vault_dir};
 
 /// Local credential vault for AI agents. Agents hold `jn://` references; secrets stay sealed.
 ///
@@ -99,8 +97,11 @@ impl Target {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Open the local desktop vault manager (requires a build with the desktop feature)
-    Gui,
+    /// Open or manage the local desktop vault manager (delegates to jinnang-gui)
+    Gui {
+        #[command(subcommand)]
+        action: Option<GuiAction>,
+    },
 
     /// Create a vault and write its offline recovery kit
     Init {
@@ -367,18 +368,57 @@ enum PendingAction {
     Reject { id: String },
 }
 
-fn vault_dir(cli: &Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(p) = cli {
-        return Ok(p.clone());
+#[derive(Subcommand)]
+enum GuiAction {
+    /// Register the desktop menu entry and icon for jinnang-gui
+    Install,
+    /// Remove the desktop menu entry and icon (keeps vault data)
+    Uninstall,
+}
+
+fn find_gui_binary() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("jinnang-gui");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
     }
-    if let Some(p) = std::env::var_os("JINNANG_VAULT") {
-        return Ok(PathBuf::from(p));
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("jinnang-gui");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
-    if let Some(p) = std::env::var_os("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(p).join("jinnang/vault"));
+    None
+}
+
+fn launch_gui(vault: Option<&Path>, action: Option<GuiAction>) -> Result<()> {
+    let bin = find_gui_binary().ok_or_else(|| {
+        anyhow::anyhow!(
+            "jinnang-gui is not installed; install it with `install.sh --gui` or `cargo build --features desktop --bin jinnang-gui`"
+        )
+    })?;
+    let mut cmd = ProcessCommand::new(&bin);
+    if let Some(dir) = vault {
+        cmd.arg("--vault").arg(dir);
     }
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".local/share/jinnang/vault"))
+    match action {
+        Some(GuiAction::Install) => {
+            cmd.arg("--install");
+        }
+        Some(GuiAction::Uninstall) => {
+            cmd.arg("--uninstall");
+        }
+        None => {}
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to launch {}", bin.display()))?;
+    ensure!(status.success(), "jinnang-gui exited with status {status}");
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -411,13 +451,8 @@ fn run(cli: Cli) -> Result<()> {
     };
     let dir = vault_dir(&cli.vault)?;
     match command {
-        Command::Gui => {
-            #[cfg(all(feature = "desktop", target_os = "linux"))]
-            desktop::open(&dir)?;
-            #[cfg(not(all(feature = "desktop", target_os = "linux")))]
-            bail!(
-                "the desktop window requires Linux and a build with `cargo build --features desktop`"
-            );
+        Command::Gui { action } => {
+            launch_gui(cli.vault.as_deref(), action)?;
         }
         Command::Init {
             recovery_kit,
@@ -1019,49 +1054,11 @@ fn submit(
     Ok(Some(record))
 }
 
-fn audit_delete(vault: &Vault, event: &str, e: &EntryRecord) -> Result<()> {
-    vault.audit(json!({
-        "event": event, "ref": e.entry_ref.to_string(), "entry_id": e.id,
-        "versions": e.versions.iter().map(|v| v.version).collect::<Vec<_>>(),
-        "caller": jinnang::store::submitter(), "session": run::session_hints(),
-    }))
-}
-
-fn purge_after_str(e: &EntryRecord) -> String {
-    jinnang::store::purge_after(e)
-        .and_then(|t| {
-            t.format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        })
-        .unwrap_or_else(|| "unknown".into())
-}
-
 /// Unlocks for a write and first purges trash past its retention.
 fn unlock_for_write(vault: &mut Vault, passphrase: &SecretString) -> Result<KeyMaterial> {
     let keys = vault.unlock(passphrase)?;
     purge_expired(vault, &keys);
     Ok(keys)
-}
-
-/// Housekeeping: a failure is reported but never blocks the write that triggered it.
-fn purge_expired(vault: &mut Vault, keys: &KeyMaterial) {
-    match vault.purge_expired(keys, time::OffsetDateTime::now_utc()) {
-        Ok(purged) => {
-            for error in &purged.cleanup_errors {
-                eprintln!("jinnang: warning: purging expired trash failed: {error:#}");
-            }
-            for r in &purged.entries {
-                if let Err(e) = audit_delete(vault, "trash.expire", r) {
-                    eprintln!("jinnang: warning: {e:#}");
-                }
-                eprintln!(
-                    "purged {} ({}) from the trash: deleted more than 7 days ago",
-                    r.entry_ref, r.id
-                );
-            }
-        }
-        Err(e) => eprintln!("jinnang: warning: purging expired trash failed: {e:#}"),
-    }
 }
 
 fn trash(dir: &Path, action: TrashAction) -> Result<()> {
@@ -1191,20 +1188,4 @@ fn print_entries(mut entries: Vec<&EntryRecord>, json: bool) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn entry_json(e: &EntryRecord) -> serde_json::Value {
-    json!({
-        "ref": e.entry_ref.to_string(),
-        "id": e.id,
-        "type": e.ty,
-        "labels": e.labels,
-        "description": e.description,
-        "version": e.current,
-        "updated_at": e.updated_at,
-        "public": e.public,
-        "secret_fields": e.secret_fields,
-        "binary_fields": e.binary_fields,
-        "versions": e.versions.iter().map(|v| v.version).collect::<Vec<_>>(),
-    })
 }

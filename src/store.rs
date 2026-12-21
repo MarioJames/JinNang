@@ -1132,6 +1132,22 @@ impl Vault {
         self.read_at(identity, entry_ref, None)
     }
 
+    /// Decrypts version `version` of a resolved record (active or deleted).
+    pub fn read_record_at(
+        &self,
+        identity: &x25519::Identity,
+        entry: &EntryRecord,
+        version: Option<u32>,
+    ) -> Result<Payload> {
+        let wanted = version.unwrap_or(entry.current);
+        let v = entry
+            .versions
+            .iter()
+            .find(|v| v.version == wanted)
+            .with_context(|| format!("{} has no version v{wanted}", entry.entry_ref))?;
+        self.read_version(identity, entry, v)
+    }
+
     /// Decrypts version `version` of an entry, or the current one for `None`.
     pub fn read_at(
         &self,
@@ -1143,13 +1159,7 @@ impl Vault {
             .find(entry_ref)
             .with_context(|| format!("{entry_ref} does not exist"))?
             .clone();
-        let wanted = version.unwrap_or(e.current);
-        let v = e
-            .versions
-            .iter()
-            .find(|v| v.version == wanted)
-            .with_context(|| format!("{entry_ref} has no version v{wanted}"))?;
-        let payload = self.read_version(identity, &e, v)?;
+        let payload = self.read_record_at(identity, &e, version)?;
         Ok((e, payload))
     }
 

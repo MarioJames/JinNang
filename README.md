@@ -69,22 +69,32 @@ cargo install --locked --path .
 
 Linux 桌面版与命令行使用同一个凭证库。列表和详情以引用的最后一段显示凭证名称，可通过搜索和复制按钮使用完整的 `jn://` 引用。勾选多条凭证可批量移入回收站，回收站支持确认后彻底删除所选凭证及其历史版本。
 
-桌面版需要 GTK 3 和 WebKitGTK 4.1 的开发库（Debian / Ubuntu 的 `libgtk-3-dev` 和 `libwebkit2gtk-4.1-dev`）。在仓库目录中构建和启动：
+预编译安装桌面端（需要 GTK 3 与 WebKitGTK 4.1 运行库）：
+
+```sh
+curl -fsSLo jinnang-install.sh https://github.com/MarioJames/JinNang/releases/latest/download/install.sh && bash jinnang-install.sh --gui
+```
+
+这会从同一个 release 下载并校验桌面端压缩包，试运行通过后安装 `jinnang-gui`，并把它注册到系统应用菜单、安装图标。之后可以从应用菜单启动，或在命令行运行 `jinnang gui`。已安装桌面端后，也可以用 `jinnang-gui --install` / `jinnang-gui --uninstall` 单独添加或移除应用菜单入口和图标；用 `bash jinnang-install.sh --uninstall-gui` 可卸载 `jinnang-gui` 本身，命令行 `jinnang` 与凭证库数据都会保留。
+
+从源码构建桌面端需要 GTK 3 和 WebKitGTK 4.1 的开发库（Debian / Ubuntu 的 `libgtk-3-dev` 和 `libwebkit2gtk-4.1-dev`）。在仓库目录中构建和启动：
 
 ```sh
 cargo build --locked --features desktop
 ./target/debug/jinnang gui
 ```
 
-也可以从源码执行 `cargo install --locked --path . --features desktop`，之后使用 `jinnang gui`。桌面版由这一构建选项启用，自动发布的静态包提供命令行版。
+也可以从源码执行 `cargo install --locked --path . --features desktop`，之后使用 `jinnang gui`。
 
 在窗口中按 `Ctrl+F` 聚焦搜索，按方向键浏览结果，按 `Enter` 打开详情。使用 `Ctrl+Shift+C` 复制当前凭证引用，或用 `Ctrl+E` 编辑资料。
 
-桌面版读取现有库，首次使用时按下文运行 `jinnang init` 创建凭证库。若有多个库，可用 `jinnang --vault /path/to/vault gui` 选择。修改时优先使用已有的免交互解锁配置，也可在窗口中输入主口令。凭证详情仅显示公开字段和受保护字段的名称，已有文件字段可继续通过命令行更新。
+桌面版读取现有库，首次使用时按下文运行 `jinnang init` 创建凭证库。若有多个库，可用 `jinnang --vault /path/to/vault gui` 选择。修改时优先使用已有的免交互解锁配置，也可在窗口中输入主口令。
+
+凭证详情默认只显示公开字段，以及受保护字段和受保护文件的名称。在详情页查看或复制受保护字段、切换历史版本或导出受保护文件前，桌面版会要求验证密码：输入主口令；若已开启免交互解锁，也可使用本机登录密码验证。验证通过后，才可按需查看、复制受保护字段，切换历史版本并导出受保护文件。文件字段内容的更新仍可通过命令行进行。
 
 ### 自动发布
 
-PR 会执行格式、Clippy、安装脚本检查，以及 Linux x86_64 / ARM64 的测试和 release 构建。合入 `main` 后，同样的检查全部通过才会创建 `main-<完整提交SHA>` GitHub Release，并标为 Latest。Release 包含两个架构的 `.tar.gz`、`install.sh` 和 `SHA256SUMS`，只使用 GitHub 自带的 `GITHUB_TOKEN`，不需要配置发布密钥。
+PR 会执行格式、Clippy、安装脚本检查，以及 Linux x86_64 / ARM64 的测试和 release 构建。合入 `main` 后，同样的检查全部通过才会创建 `main-<完整提交SHA>` GitHub Release，并标为 Latest。Release 包含两个架构的命令行二进制与桌面端 `jinnang-gui` 的 `.tar.gz`、`install.sh` 和 `SHA256SUMS`，只使用 GitHub 自带的 `GITHUB_TOKEN`，不需要配置发布密钥。
 
 每个提交的 release 独立保留，不覆盖历史产物；Cargo 版本取自 `Cargo.toml`，具体构建以 release tag 和提交为准。默认分支也可手动运行 `CI and release` 工作流；同一提交已发布时不重复发布或覆盖。发布先创建草稿、上传产物，最后公开，上传失败不会把缺产物的版本标为 Latest。
 
